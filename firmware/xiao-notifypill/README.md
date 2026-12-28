@@ -35,7 +35,7 @@ Firmware for the BLE vibration pill companion used by the NotifyPill Android app
 ## Wiring
 
 ```text
-[Battery -] ───────────▶ [XIAO BAT-] (used as common GND; XIAO GND pin left unconnected)              └──▶ [XIAO GND] (common GND with MOSFET Source)
+[Battery -] ───────────▶ [XIAO BAT-] (used as common GND; XIAO GND pin left unconnected)
 [Battery + (3.7V)] ────▶ [XIAO BAT+]
 [XIAO 3V3 (3.3V)] ─────▶ [Vibration Motor + (red)]
                          [Vibration Motor - (yellow)]
