@@ -20,9 +20,8 @@ Firmware for the BLE vibration pill companion used by the NotifyPill Android app
 - **MOSFET**: 2SK4017 (low-side N-ch, gate driven from `D0` via series resistor `R_gate`)
 - **Resistors**: `R_gate` (record actual value); recommended 10kΩ gate-to-GND pull-down if fitted
 - **Vibration motor**: LA3R5-480DE (cylindrical high-vibration motor)
-- **Enclosure**: Takachi Electronics (タカチ電機工業) PS-50B portable plastic case
 - **Battery**: 3.7V LiPo (connected to `BAT+` / `BAT-`)
-
+- **Enclosure**: Takachi Electronics (タカチ電機工業) PS-50B portable plastic case
 
 ## BLE Specification
 
