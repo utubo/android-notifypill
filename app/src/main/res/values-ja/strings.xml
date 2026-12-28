@@ -1,0 +1,40 @@
+<resources>
+    <!-- App & Status -->
+    <string name="mac_unregistered">未登録</string>
+    <string name="status_idle">待機中</string>
+    <string name="battery_na">不明</string>
+    <string name="hint_unpair">ヒント: スキャンに失敗する場合は、Bluetooth設定でNotifyPillのペアリングを解除してください。</string>
+
+    <!-- Device & Test -->
+    <string name="section_device_test">デバイス・テスト</string>
+    <string name="btn_scan_connect">スキャン＆接続（MAC保存）</string>
+    <string name="btn_send_1">テスト送信: 1\n（通知）</string>
+    <string name="btn_send_2">テスト送信: 2\n（着信）</string>
+    <string name="btn_send_custom">カスタム送信:\nP:220,150,100,150</string>
+    <string name="btn_refresh_battery">バッテリー情報更新</string>
+
+    <!-- Power Settings -->
+    <string name="section_power">電源設定</string>
+    <string name="btn_open_battery_settings">バッテリー最適化の設定</string>
+
+    <!-- MacroDroid: Action > Send Intent -->
+    <string name="section_macrodroid_copy">MacroDroid: アクション &gt; インテントを送信</string>
+    <string name="content_desc_copy">コピー</string>
+    <string name="target">ターゲット</string>
+    <string name="category">カテゴリー</string>
+    <string name="_package">パッケージ</string>
+    <string name="_class">クラス</string>
+    <string name="action">アクション</string>
+    <string name="action_hint">1つ選択</string>
+    <string name="btn_copy_action_notify">通知（np.notify）</string>
+    <string name="btn_copy_action_call">着信（np.call）</string>
+    <string name="btn_copy_action_custom">カスタム（np.custom）</string>
+    <string name="extra">エスクトラ1（カスタム用）</string>
+    <string name="key">パラメーター名</string>
+    <string name="value">値</string>
+    <string name="btn_copy_extra_pattern_sample">サンプルをコピー（%1$s）</string>
+
+    <!-- Feedback -->
+    <string name="toast_copied">コピーしました: %1$s</string>
+    <string name="toast_battery_settings_unavailable">バッテリー設定を開けませんでした。</string>
+</resources>

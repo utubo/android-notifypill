@@ -1,0 +1,55 @@
+<resources>
+    <!-- App & Status -->
+    <string name="app_name" translatable="false">NotifyPill</string>
+    <string name="mac_template" translatable="false">MAC: %1$s</string>
+    <string name="mac_unregistered">Unregistered</string>
+    <string name="status_template" translatable="false">MAC: %1$s\nBattery: %2$s\nStatus: %3$s</string>
+    <string name="status_idle">Idle</string>
+    <string name="battery_na">N/A</string>
+    <string name="battery_percent" translatable="false">%1$d%%</string>
+    <string name="hint_unpair">Tip: Remove the NotifyPill pairing in Bluetooth settings if scanning fails.</string>
+
+    <!-- Device & Test -->
+    <string name="section_device_test">Device &amp; Test</string>
+    <string name="btn_scan_connect">Scan &amp; Connect (Save MAC)</string>
+    <string name="btn_send_1">Send Test: 1\n(Notification)</string>
+    <string name="btn_send_2">Send Test: 2\n(Call)</string>
+    <string name="btn_send_custom">Send Custom:\nP:220,150,100,150</string>
+    <string name="btn_refresh_battery">Refresh Battery</string>
+
+    <!-- Power Settings -->
+    <string name="section_power">Power Settings</string>
+    <string name="btn_open_battery_settings">Battery Optimization Settings</string>
+
+    <!-- MacroDroid: Action > Send Intent -->
+    <string name="section_macrodroid_copy">MacroDroid: Action &gt; Send Intent</string>
+    <string name="content_desc_copy">Copy</string>
+
+    <!-- MacroDroid: Fixed Values -->
+    <string name="target">Target</string>
+    <string name="broadcast" translatable="false">Broadcast</string>
+    <string name="category">Category</string>
+    <string name="none" translatable="false">None</string>
+
+    <!-- MacroDroid: Action -->
+    <string name="action">Action</string>
+    <string name="action_hint">Choose one</string>
+    <string name="btn_copy_action_notify">NOTIFY (np.notify)</string>
+    <string name="btn_copy_action_call">CALL (np.call)</string>
+    <string name="btn_copy_action_custom">CUSTOM (np.custom)</string>
+
+    <!-- MacroDroid: Component -->
+    <string name="_package">Package</string>
+    <string name="_class">Class</string>
+
+    <!-- MacroDroid: Extra -->
+    <string name="extra">Extra1 (for Custom)</string>
+    <string name="key">Key</string>
+    <string name="pattern" translatable="false">pattern</string>
+    <string name="value">Value</string>
+    <string name="btn_copy_extra_pattern_sample">Copy Sample (%1$s)</string>
+
+    <!-- Feedback -->
+    <string name="toast_copied">Copied: %1$s</string>
+    <string name="toast_battery_settings_unavailable">Unable to open battery settings.</string>
+</resources>

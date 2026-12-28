@@ -1,0 +1,10 @@
+<!-- res/drawable/bg_btn_filled.xml -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="?attr/colorControlHighlight">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="14dp" />
+            <solid android:color="?attr/colorPrimary" />
+        </shape>
+    </item>
+</ripple>
