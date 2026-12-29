@@ -50,7 +50,7 @@ Firmware for the BLE vibration pill companion used by the NotifyPill Android app
 Command Payloads (Write Characteristic)
 - `1`: Notification pattern (`NOTIFY_TIME`, 150, `NOTIFY_TIME` ms)
 - `2`: Call pattern (`CALL_TIME` ms)
-- `P:<duty>,<on_ms>,<off_ms>,...` (legacy text): Custom ON/OFF duration queue (`duty` in `0..255`, up to 16 steps; each step clamped to `0..5000` ms; may hit the 20-byte ATT MTU limit)
+- `P:<duty>,<on_ms>,<off_ms>,...` (string): Custom ON/OFF duration queue (`duty` in `0..255`, up to 16 steps; each step clamped to `0..5000` ms; may hit the 20-byte ATT MTU limit)
 - `0x10 <duty> <units_10ms>...` (binary): Compact custom pattern (`duty` in `0..255`, each step in 10 ms units, up to 18 steps within 20 bytes)
 
 ## Notes & Flashing
