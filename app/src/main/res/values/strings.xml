@@ -14,7 +14,7 @@
     <string name="btn_scan_connect">Scan &amp; Connect (Save MAC)</string>
     <string name="btn_send_1">Send Test: 1\n(Notification)</string>
     <string name="btn_send_2">Send Test: 2\n(Call)</string>
-    <string name="btn_send_custom">Send Custom:\nP:220,150,100,150</string>
+    <string name="btn_send_custom">Send Custom:\n%1$s</string>
     <string name="btn_refresh_battery">Refresh Battery</string>
 
     <!-- Power Settings -->

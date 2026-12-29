@@ -26,7 +26,7 @@ class MainActivity : ComponentActivity() {
     private companion object {
         const val RECEIVER_CLASS = "dev.utubo.notifypill.MacroCommandReceiver"
         const val EXTRA_PATTERN = "pattern"
-        const val SAMPLE_PATTERN = "P:220,150,100,150"
+        const val SAMPLE_PATTERN = "P:220,150,100,150,100,150"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
         binding.btnSend1.setOnClickListener { sendLocalAction(MacroCommandReceiver.ACTION_NOTIFY) }
         binding.btnSend2.setOnClickListener { sendLocalAction(MacroCommandReceiver.ACTION_CALL) }
         binding.btnSendCustom.setOnClickListener { sendLocalCustom(SAMPLE_PATTERN) }
+        binding.btnSendCustom.text = getString(R.string.btn_send_custom, SAMPLE_PATTERN)
         binding.btnBattery.setOnClickListener { BleManager.requestBatteryRead() }
 
         binding.btnCopyActionNotify.setOnClickListener {

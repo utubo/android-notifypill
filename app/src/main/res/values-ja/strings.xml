@@ -10,7 +10,7 @@
     <string name="btn_scan_connect">スキャン＆接続（MAC保存）</string>
     <string name="btn_send_1">テスト送信: 1\n（通知）</string>
     <string name="btn_send_2">テスト送信: 2\n（着信）</string>
-    <string name="btn_send_custom">カスタム送信:\nP:220,150,100,150</string>
+    <string name="btn_send_custom">カスタム送信:\n%1$s</string>
     <string name="btn_refresh_battery">バッテリー情報更新</string>
 
     <!-- Power Settings -->
