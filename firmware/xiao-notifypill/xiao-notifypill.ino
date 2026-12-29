@@ -22,6 +22,9 @@ constexpr size_t MAX_PATTERN_STEPS = 16;
 constexpr size_t PATTERN_BUF_MAX = 64;
 constexpr uint32_t BATTERY_POLL_MS = 60000;
 
+// Binary packet tags
+constexpr uint8_t TAG_CUSTOM_PATTERN = 0x10;
+
 // BLE UUIDs
 constexpr const char* DEVICE_NAME = "NotifyPill";
 constexpr const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
@@ -34,7 +37,7 @@ BLECharacteristic notifyChar(CHR_NOTIFY_UUID);
 BLEBas batteryService;
 
 struct PendingPattern {
-    char buf[PATTERN_BUF_MAX];
+    uint8_t buf[PATTERN_BUF_MAX];
     size_t len;
 };
 
@@ -56,6 +59,17 @@ bool g_motorOn = false;
 bool g_playing = false;
 uint32_t g_stepDeadlineMs = 0;
 uint32_t g_lastBatteryPollMs = 0;
+
+static void formatHex(const uint8_t* data, size_t len, char* out, size_t outSize) {
+    if (outSize == 0) return;
+    static const char kHexDigits[] = "0123456789ABCDEF";
+    size_t pos = 0;
+    for (size_t i = 0; i < len && (pos + 2) < outSize; ++i) {
+        out[pos++] = kHexDigits[(data[i] >> 4) & 0x0F];
+        out[pos++] = kHexDigits[data[i] & 0x0F];
+    }
+    out[pos] = '\0';
+}
 
 void setMotorState(bool on, uint8_t duty = MOTOR_PWM_DUTY) {
     g_motorOn = on;
@@ -86,6 +100,23 @@ void startPattern(const PatternQueue& pattern) {
     g_motorOn = true;
     g_stepDeadlineMs = millis() + g_playback.durationsMs[0];
     setMotorState(true, g_playback.duty);
+}
+
+bool parseBinaryPattern(const uint8_t* data, size_t len, PatternQueue& out) {
+    out.count = 0;
+    out.duty = MOTOR_PWM_DUTY;
+    if (data == nullptr || len < 3 || data[0] != TAG_CUSTOM_PATTERN) return false;
+
+    out.duty = data[1];
+    const size_t stepCount = len - 2;
+    for (size_t i = 0; i < stepCount && out.count < MAX_PATTERN_STEPS; ++i) {
+        uint32_t ms = static_cast<uint32_t>(data[2 + i]) * 10U;
+        if (ms > MAX_STEP_MS) {
+            ms = MAX_STEP_MS;
+        }
+        out.durationsMs[out.count++] = ms;
+    }
+    return out.count > 0;
 }
 
 bool parseCustomPattern(const char* input, PatternQueue& out) {
@@ -143,7 +174,7 @@ bool parseCustomPattern(const char* input, PatternQueue& out) {
     return out.count > 0;
 }
 
-void dispatchCommand(const char* cmd) {
+void dispatchTextCommand(const char* cmd) {
     if (cmd == nullptr || cmd[0] == '\0') return;
 
     const char* trimmed = cmd;
@@ -158,6 +189,9 @@ void dispatchCommand(const char* cmd) {
         q.durationsMs[1] = 150;
         q.durationsMs[2] = NOTIFY_TIME_MS;
         q.count = 3;
+        Serial.printf("[CMD] preset=1 duty=%u count=%u\n",
+                      static_cast<unsigned>(q.duty),
+                      static_cast<unsigned>(q.count));
         startPattern(q);
         return;
     }
@@ -167,6 +201,9 @@ void dispatchCommand(const char* cmd) {
         q.duty = MOTOR_PWM_DUTY;
         q.durationsMs[0] = CALL_TIME_MS;
         q.count = 1;
+        Serial.printf("[CMD] preset=2 duty=%u count=%u\n",
+                      static_cast<unsigned>(q.duty),
+                      static_cast<unsigned>(q.count));
         startPattern(q);
         return;
     }
@@ -176,9 +213,33 @@ void dispatchCommand(const char* cmd) {
         ((trimmed[0] == 'P' || trimmed[0] == 'p') && trimmed[1] == ':')) {
         PatternQueue q{};
         if (parseCustomPattern(trimmed, q)) {
+            Serial.printf("[CMD] text duty=%u count=%u\n",
+                          static_cast<unsigned>(q.duty),
+                          static_cast<unsigned>(q.count));
             startPattern(q);
         }
     }
+}
+
+void dispatchCommand(const PendingPattern& pkt) {
+    if (pkt.len == 0) return;
+
+    if (pkt.buf[0] == TAG_CUSTOM_PATTERN) {
+        PatternQueue q{};
+        if (parseBinaryPattern(pkt.buf, pkt.len, q)) {
+            Serial.printf("[BIN] duty=%u count=%u\n",
+                          static_cast<unsigned>(q.duty),
+                          static_cast<unsigned>(q.count));
+            startPattern(q);
+        }
+        return;
+    }
+
+    char textBuf[PATTERN_BUF_MAX];
+    const size_t n = (pkt.len >= PATTERN_BUF_MAX) ? (PATTERN_BUF_MAX - 1) : pkt.len;
+    memcpy(textBuf, pkt.buf, n);
+    textBuf[n] = '\0';
+    dispatchTextCommand(textBuf);
 }
 
 void updatePlayback() {
@@ -231,10 +292,14 @@ void onWriteCallback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, u
     (void)chr;
     if (data == nullptr || len == 0) return;
 
+    const size_t copyLen = (len > PATTERN_BUF_MAX) ? PATTERN_BUF_MAX : len;
+
+    char hexBuf[(PATTERN_BUF_MAX * 2) + 1];
+    formatHex(data, copyLen, hexBuf, sizeof(hexBuf));
+    Serial.printf("[RX] len=%u hex=%s\n", static_cast<unsigned>(len), hexBuf);
+
     PendingPattern incoming{};
-    const size_t copyLen = (len >= PATTERN_BUF_MAX) ? (PATTERN_BUF_MAX - 1) : len;
     memcpy(incoming.buf, data, copyLen);
-    incoming.buf[copyLen] = '\0';
     incoming.len = copyLen;
 
     noInterrupts();
@@ -270,6 +335,15 @@ void startAdvertising() {
 void setup() {
     pinMode(PIN_MOTOR, OUTPUT);
     stopPlayback();
+
+    pinMode(VBAT_ENABLE, OUTPUT);
+    digitalWrite(VBAT_ENABLE, HIGH);
+
+    Serial.begin(115200);
+    uint32_t serialWaitStart = millis();
+    while (!Serial && (millis() - serialWaitStart < 1500)) {
+        delay(10);
+    }
 
     Bluefruit.begin();
     Bluefruit.setTxPower(4);
@@ -313,7 +387,7 @@ void loop() {
     interrupts();
 
     if (hasNew) {
-        dispatchCommand(g_activeIncoming.buf);
+        dispatchCommand(g_activeIncoming);
     }
 
     updatePlayback();
