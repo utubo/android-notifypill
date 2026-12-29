@@ -45,8 +45,38 @@ object BleManager {
     private const val MAX_CONSECUTIVE_WRITE_FAILURES = 2
     private const val MAX_BATTERY_TIMEOUTS = 2
 
+    private const val MAX_BLE_PAYLOAD_BYTES = 20
+    private const val MAX_BINARY_STEPS = 18 // 1(tag) + 1(duty) + 18 = 20 bytes
+    private const val TAG_CUSTOM_PATTERN: Byte = 0x10
+
+    private data class QueuedCommand(
+        val rawCmd: String,
+        val payload: ByteArray,
+        val hex: String,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (javaClass != other?.javaClass) return false
+
+            other as QueuedCommand
+
+            if (rawCmd != other.rawCmd) return false
+            if (!payload.contentEquals(other.payload)) return false
+            if (hex != other.hex) return false
+
+            return true
+        }
+
+        override fun hashCode(): Int {
+            var result = rawCmd.hashCode()
+            result = 31 * result + payload.contentHashCode()
+            result = 31 * result + hex.hashCode()
+            return result
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val commandQueue = ArrayDeque<String>()
+    private val commandQueue = ArrayDeque<QueuedCommand>()
 
     private var bluetoothGatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
@@ -59,7 +89,7 @@ object BleManager {
     private var statusMessage = "Idle"
     private var statusListener: ((status: String, batteryPercent: Int?) -> Unit)? = null
 
-    private var pendingWriteCmd: String? = null
+    private var pendingWrite: QueuedCommand? = null
     private var pendingWriteType: Int = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
     private var consecutiveWriteFailures = 0
     private var awaitingBatteryRead = false
@@ -74,23 +104,26 @@ object BleManager {
     }
 
     private val writeStallRunnable = Runnable {
-        val stalledCmd = pendingWriteCmd ?: return@Runnable
-        Log.w(TAG, "Write stall detected for cmd=$stalledCmd (type=$pendingWriteType)")
-        pendingWriteCmd = null
+        val stalled = pendingWrite ?: return@Runnable
+        Log.w(
+            TAG,
+            "Write stall detected for cmd=${stalled.rawCmd} len=${stalled.payload.size} hex=${stalled.hex} (type=$pendingWriteType)"
+        )
+        pendingWrite = null
 
         if (pendingWriteType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE &&
-            commandQueue.peekFirst() == stalledCmd
+            commandQueue.peekFirst() === stalled
         ) {
             commandQueue.removeFirst()
             consecutiveWriteFailures = 0
-            reportStatus("Sent (no-resp timeout): $stalledCmd")
+            reportStatus("Sent (no-resp timeout): ${stalled.rawCmd} [${stalled.hex}]")
             flushQueueIfReady()
             return@Runnable
         }
 
         consecutiveWriteFailures += 1
         if (consecutiveWriteFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
-            forceReconnect("Write timeout ($stalledCmd)")
+            forceReconnect("Write timeout (${stalled.rawCmd})")
         } else {
             flushQueueIfReady()
         }
@@ -155,9 +188,43 @@ object BleManager {
     private fun clearTransientTimersAndFlags() {
         mainHandler.removeCallbacks(writeStallRunnable)
         mainHandler.removeCallbacks(batteryTimeoutRunnable)
-        pendingWriteCmd = null
+        pendingWrite = null
         awaitingBatteryRead = false
         pendingCccdDescriptor = null
+    }
+
+    private fun toHex(bytes: ByteArray): String {
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            sb.append(String.format("%02X", b.toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+
+    private fun encodePayload(cmd: String): ByteArray? {
+        if (cmd == "1" || cmd == "2") {
+            return cmd.toByteArray(Charsets.UTF_8)
+        }
+
+        if (cmd.startsWith("P:")) {
+            val parts = cmd.removePrefix("P:").split(",")
+            if (parts.size < 2 || parts.size % 2 != 0) return null
+            val duty = parts[0].toIntOrNull()?.coerceIn(0, 255) ?: return null
+            val durations = parts.drop(1).map { it.toIntOrNull() ?: return null }
+            val stepCount = minOf(durations.size, MAX_BINARY_STEPS)
+            val out = ByteArray(2 + stepCount)
+            out[0] = TAG_CUSTOM_PATTERN
+            out[1] = duty.toByte()
+            for (i in 0 until stepCount) {
+                val ms = durations[i].coerceIn(0, 5000)
+                val units = if (ms == 0) 0 else ((ms + 5) / 10).coerceIn(1, 255)
+                out[2 + i] = units.toByte()
+            }
+            return out
+        }
+
+        val bytes = cmd.toByteArray(Charsets.UTF_8)
+        return if (bytes.size <= MAX_BLE_PAYLOAD_BYTES) bytes else null
     }
 
     fun enqueueCommand(context: Context, cmd: String) {
@@ -165,6 +232,13 @@ object BleManager {
             reportStatus("Invalid command: $cmd")
             return
         }
+        val payload = encodePayload(cmd) ?: run {
+            reportStatus("Encode failed: $cmd")
+            return
+        }
+        val hex = toHex(payload)
+        val item = QueuedCommand(rawCmd = cmd, payload = payload, hex = hex)
+
         val appContext = context.applicationContext
         appContextRef = appContext
 
@@ -172,7 +246,8 @@ object BleManager {
             if (commandQueue.size >= MAX_QUEUE_SIZE) {
                 commandQueue.removeFirst()
             }
-            commandQueue.addLast(cmd)
+            commandQueue.addLast(item)
+            Log.d(TAG, "Queued cmd=$cmd len=${payload.size} hex=$hex")
 
             if (isConnected && bluetoothGatt != null && writeChar != null) {
                 flushQueueIfReady()
@@ -213,15 +288,15 @@ object BleManager {
 
     @SuppressLint("MissingPermission")
     private fun flushQueueIfReady() {
-        if (pendingWriteCmd != null || awaitingBatteryRead || pendingCccdDescriptor != null) return
+        if (pendingWrite != null || awaitingBatteryRead || pendingCccdDescriptor != null) return
         val gatt = bluetoothGatt ?: return
         val char = writeChar ?: return
         if (!isConnected || commandQueue.isEmpty()) return
 
         val nextCmd = commandQueue.peekFirst() ?: return
         val writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        if (writeCmdInternal(gatt, char, nextCmd, writeType)) {
-            pendingWriteCmd = nextCmd
+        if (writePayloadInternal(gatt, char, nextCmd, writeType)) {
+            pendingWrite = nextCmd
             pendingWriteType = writeType
             mainHandler.removeCallbacks(writeStallRunnable)
             mainHandler.postDelayed(writeStallRunnable, WRITE_STALL_TIMEOUT_MS)
@@ -345,13 +420,13 @@ object BleManager {
 
     @Suppress("SameParameterValue")
     @SuppressLint("MissingPermission")
-    private fun writeCmdInternal(
+    private fun writePayloadInternal(
         gatt: BluetoothGatt,
         char: BluetoothGattCharacteristic,
-        cmd: String,
+        item: QueuedCommand,
         writeType: Int,
     ): Boolean {
-        val bytes = cmd.toByteArray(Charsets.UTF_8)
+        val bytes = item.payload
         val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             gatt.writeCharacteristic(char, bytes, writeType) == BluetoothStatusCodes.SUCCESS
         } else {
@@ -362,23 +437,25 @@ object BleManager {
             @Suppress("DEPRECATION")
             gatt.writeCharacteristic(char)
         }
-        if (!ok) {
-            reportStatus("Write failed: $cmd")
+        if (ok) {
+            Log.d(TAG, "Sent cmd=${item.rawCmd} len=${bytes.size} hex=${item.hex}")
+        } else {
+            reportStatus("Write failed: ${item.rawCmd} len=${bytes.size} hex=${item.hex}")
         }
         return ok
     }
 
     private fun handleWriteCompleted(success: Boolean) {
         mainHandler.removeCallbacks(writeStallRunnable)
-        val finishedCmd = pendingWriteCmd
-        pendingWriteCmd = null
+        val finished = pendingWrite
+        pendingWrite = null
 
         if (success) {
             consecutiveWriteFailures = 0
-            if (finishedCmd != null && commandQueue.peekFirst() == finishedCmd) {
+            if (finished != null && commandQueue.peekFirst() === finished) {
                 commandQueue.removeFirst()
             }
-            reportStatus("Sent: ${finishedCmd ?: ""}")
+            reportStatus("Sent: ${finished?.rawCmd ?: ""} [${finished?.hex ?: ""}]")
             flushQueueIfReady()
         } else {
             consecutiveWriteFailures += 1
@@ -409,7 +486,7 @@ object BleManager {
 
     @SuppressLint("MissingPermission")
     fun requestBatteryRead() {
-        if (!isConnected || awaitingBatteryRead || pendingWriteCmd != null || pendingCccdDescriptor != null) return
+        if (!isConnected || awaitingBatteryRead || pendingWrite != null || pendingCccdDescriptor != null) return
         val gatt = bluetoothGatt ?: return
         val batteryChar = gatt.getService(BATTERY_SERVICE_UUID)
             ?.getCharacteristic(BATTERY_LEVEL_UUID) ?: return
@@ -451,21 +528,25 @@ object BleManager {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             mainHandler.post {
-                if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                    isConnecting = false
-                    reportStatus("Connected, discovering services")
-                    gatt.discoverServices()
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    clearTransientTimersAndFlags()
-                    isConnected = false
-                    isConnecting = false
-                    writeChar = null
-                    reportStatus("Disconnected (status=$status)")
-                    gatt.close()
-                    if (bluetoothGatt == gatt) bluetoothGatt = null
-                    scheduleRetry()
-                } else {
-                    forceReconnect("Connection error (status=$status, state=$newState)")
+                when (newState) {
+                    BluetoothProfile.STATE_CONNECTED if status == BluetoothGatt.GATT_SUCCESS -> {
+                        isConnecting = false
+                        reportStatus("Connected, discovering services")
+                        gatt.discoverServices()
+                    }
+                    BluetoothProfile.STATE_DISCONNECTED -> {
+                        clearTransientTimersAndFlags()
+                        isConnected = false
+                        isConnecting = false
+                        writeChar = null
+                        reportStatus("Disconnected (status=$status)")
+                        gatt.close()
+                        if (bluetoothGatt == gatt) bluetoothGatt = null
+                        scheduleRetry()
+                    }
+                    else -> {
+                        forceReconnect("Connection error (status=$status, state=$newState)")
+                    }
                 }
             }
         }

@@ -1,121 +1,207 @@
+#include <Arduino.h>
 #include <bluefruit.h>
+#include <stdlib.h>
+#include <string.h>
 
-const int MOTOR_PIN = D0;
-const int VIB_POWER = 255;
-const int NOTIFY_TIME = 400;
-const int CALL_TIME   = 1000;
-
-#ifndef VBAT_ENABLE
-#define VBAT_ENABLE 14
-#endif
+// Pins
 #ifndef PIN_VBAT
 #define PIN_VBAT 32
 #endif
+#ifndef VBAT_ENABLE
+#define VBAT_ENABLE 14
+#endif
 
-#define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
-#define CHAR_WRITE_UUID     "beb5483e-36e1-4688-b7f5-ea07361b26a8"
-#define CHAR_NOTIFY_UUID    "beb5483e-36e1-4688-b7f5-ea07361b26a9"
+constexpr uint8_t PIN_MOTOR = D0;
+constexpr uint8_t MOTOR_PWM_DUTY = 255; // Adjust as needed (0..255)
 
-BLEService        notifyService(SERVICE_UUID);
-BLECharacteristic writeChar(CHAR_WRITE_UUID);
-BLECharacteristic notifyChar(CHAR_NOTIFY_UUID);
-BLEBas            blebas; // 0x180F Battery Service
+// Timing constants (ms)
+constexpr uint32_t NOTIFY_TIME_MS = 200;
+constexpr uint32_t CALL_TIME_MS = 1000;
+constexpr uint32_t MAX_STEP_MS = 5000;
+constexpr size_t MAX_PATTERN_STEPS = 16;
+constexpr size_t PATTERN_BUF_MAX = 64;
+constexpr uint32_t BATTERY_POLL_MS = 60000;
 
-constexpr int MAX_PATTERN_STEPS = 16;
-struct PatternQueue {
-    uint16_t steps[MAX_PATTERN_STEPS];
-    uint8_t  count = 0;
-    uint8_t  index = 0;
-    bool     active = false;
-    bool     motorOn = false;
-    uint32_t stepEndMs = 0;
+// BLE UUIDs
+constexpr const char* DEVICE_NAME = "NotifyPill";
+constexpr const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+constexpr const char* CHR_WRITE_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+constexpr const char* CHR_NOTIFY_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
+
+BLEService pillService(SVC_UUID);
+BLECharacteristic writeChar(CHR_WRITE_UUID);
+BLECharacteristic notifyChar(CHR_NOTIFY_UUID);
+BLEBas batteryService;
+
+struct PendingPattern {
+    char buf[PATTERN_BUF_MAX];
+    size_t len;
 };
 
-volatile int triggerMode = 0;
-PatternQueue patternQueue;
-bool pendingPattern = false;
-char pendingPatternBuf[96];
+struct PatternQueue {
+    uint32_t durationsMs[MAX_PATTERN_STEPS];
+    uint8_t duty = MOTOR_PWM_DUTY;
+    size_t count = 0;
+};
 
-uint32_t lastBatteryCheckMs = 0;
-constexpr uint32_t BATTERY_INTERVAL_MS = 60000;
-uint8_t lastBatteryPercent = 100;
+// Handoff buffer from write_callback to loop()
+volatile bool g_hasPendingPattern = false;
+PendingPattern g_pendingPattern{};
+PendingPattern g_activeIncoming{};
 
-void vibrate(int power, int durationMs) {
-    analogWrite(MOTOR_PIN, power);
-    delay(durationMs);
-    analogWrite(MOTOR_PIN, 0);
-}
+// Playback state
+PatternQueue g_playback{};
+size_t g_stepIndex = 0;
+bool g_motorOn = false;
+bool g_playing = false;
+uint32_t g_stepDeadlineMs = 0;
+uint32_t g_lastBatteryPollMs = 0;
 
-void enqueueFixedPattern(const uint16_t* steps, uint8_t count) {
-    patternQueue.count = (count > MAX_PATTERN_STEPS) ? MAX_PATTERN_STEPS : count;
-    for (uint8_t i = 0; i < patternQueue.count; i++) {
-        patternQueue.steps[i] = steps[i];
-    }
-    patternQueue.index = 0;
-    patternQueue.active = (patternQueue.count > 0);
-    patternQueue.motorOn = false;
-    patternQueue.stepEndMs = 0;
-}
-
-void parseAndQueuePattern(const char* str) {
-    const char* p = str;
-    if (p[0] == 'P' || p[0] == 'p') {
-        p++;
-        if (*p == ':') p++;
-    }
-
-    uint16_t parsed[MAX_PATTERN_STEPS];
-    uint8_t count = 0;
-
-    char buf[96];
-    strncpy(buf, p, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-
-    char* token = strtok(buf, ",");
-    while (token != nullptr && count < MAX_PATTERN_STEPS) {
-        while (*token == ' ' || *token == '\t') token++;
-        long val = strtol(token, nullptr, 10);
-        if (val < 0) val = 0;
-        // Cap step duration to avoid stuck vibration, overheating, and battery drain
-        if (val > 5000) val = 5000;
-        parsed[count++] = (uint16_t)val;
-        token = strtok(nullptr, ",");
-    }
-
-    if (count > 0) {
-        enqueueFixedPattern(parsed, count);
+void setMotorState(bool on, uint8_t duty = MOTOR_PWM_DUTY) {
+    g_motorOn = on;
+    if (on) {
+        analogWrite(PIN_MOTOR, duty);
+    } else {
+        analogWrite(PIN_MOTOR, 0);
+        digitalWrite(PIN_MOTOR, LOW);
     }
 }
 
-void updatePatternQueue() {
-    if (!patternQueue.active) return;
+void stopPlayback() {
+    g_playing = false;
+    g_stepIndex = 0;
+    g_playback.count = 0;
+    g_playback.duty = MOTOR_PWM_DUTY;
+    setMotorState(false, MOTOR_PWM_DUTY);
+}
 
-    uint32_t now = millis();
-    if (patternQueue.stepEndMs == 0) {
-        uint16_t dur = patternQueue.steps[patternQueue.index];
-        patternQueue.motorOn = (patternQueue.index % 2 == 0);
-        analogWrite(MOTOR_PIN, patternQueue.motorOn ? VIB_POWER : 0);
-        patternQueue.stepEndMs = now + dur;
+void startPattern(const PatternQueue& pattern) {
+    if (pattern.count == 0) {
+        stopPlayback();
+        return;
+    }
+    g_playback = pattern;
+    g_stepIndex = 0;
+    g_playing = true;
+    g_motorOn = true;
+    g_stepDeadlineMs = millis() + g_playback.durationsMs[0];
+    setMotorState(true, g_playback.duty);
+}
+
+bool parseCustomPattern(const char* input, PatternQueue& out) {
+    out.count = 0;
+    out.duty = MOTOR_PWM_DUTY;
+    if (input == nullptr) return false;
+
+    const char* p = input;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+
+    // Optional "P:" or "p:" prefix
+    if ((p[0] == 'P' || p[0] == 'p') && p[1] == ':') {
+        p += 2;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+    }
+
+    // First number is duty (0..255)
+    char* endPtr = nullptr;
+    unsigned long dutyVal = strtoul(p, &endPtr, 10);
+    if (endPtr == p) {
+        return false;
+    }
+    if (dutyVal > 255) {
+        dutyVal = 255;
+    }
+    out.duty = static_cast<uint8_t>(dutyVal);
+
+    p = (*endPtr == ',') ? (endPtr + 1) : endPtr;
+
+    // Remaining numbers are durationsMs (even: ON, odd: OFF)
+    while (*p != '\0' && out.count < MAX_PATTERN_STEPS) {
+        if (*p == ',' || *p == ' ' || *p == '\t') {
+            ++p;
+            continue;
+        }
+        endPtr = nullptr;
+        unsigned long val = strtoul(p, &endPtr, 10);
+        if (endPtr == p) {
+            const char* nextComma = strchr(p, ',');
+            if (nextComma == nullptr) break;
+            p = nextComma + 1;
+            continue;
+        }
+        if (val > MAX_STEP_MS) {
+            val = MAX_STEP_MS;
+        }
+        out.durationsMs[out.count++] = static_cast<uint32_t>(val);
+        p = (*endPtr == ',') ? (endPtr + 1) : endPtr;
+    }
+
+    return out.count > 0;
+}
+
+void dispatchCommand(const char* cmd) {
+    if (cmd == nullptr || cmd[0] == '\0') return;
+
+    const char* trimmed = cmd;
+    while (*trimmed == ' ' || *trimmed == '\t') {
+        ++trimmed;
+    }
+
+    if (strcmp(trimmed, "1") == 0) {
+        PatternQueue q{};
+        q.duty = MOTOR_PWM_DUTY;
+        q.durationsMs[0] = NOTIFY_TIME_MS;
+        q.durationsMs[1] = 150;
+        q.durationsMs[2] = NOTIFY_TIME_MS;
+        q.count = 3;
+        startPattern(q);
         return;
     }
 
-    if ((int32_t)(now - patternQueue.stepEndMs) >= 0) {
-        patternQueue.index++;
-        if (patternQueue.index >= patternQueue.count) {
-            analogWrite(MOTOR_PIN, 0);
-            patternQueue.active = false;
-            patternQueue.stepEndMs = 0;
-            return;
+    if (strcmp(trimmed, "2") == 0) {
+        PatternQueue q{};
+        q.duty = MOTOR_PWM_DUTY;
+        q.durationsMs[0] = CALL_TIME_MS;
+        q.count = 1;
+        startPattern(q);
+        return;
+    }
+
+    // Custom pattern: "P:duty,on,off,..." or "duty,on,off,..."
+    if (strchr(trimmed, ',') != nullptr ||
+        ((trimmed[0] == 'P' || trimmed[0] == 'p') && trimmed[1] == ':')) {
+        PatternQueue q{};
+        if (parseCustomPattern(trimmed, q)) {
+            startPattern(q);
         }
-        uint16_t dur = patternQueue.steps[patternQueue.index];
-        patternQueue.motorOn = (patternQueue.index % 2 == 0);
-        analogWrite(MOTOR_PIN, patternQueue.motorOn ? VIB_POWER : 0);
-        patternQueue.stepEndMs = now + dur;
     }
 }
 
+void updatePlayback() {
+    if (!g_playing) return;
+
+    const uint32_t now = millis();
+    if (static_cast<int32_t>(now - g_stepDeadlineMs) < 0) {
+        return;
+    }
+
+    ++g_stepIndex;
+    if (g_stepIndex >= g_playback.count) {
+        stopPlayback();
+        return;
+    }
+
+    // Even steps: ON / Odd steps: OFF
+    const bool nextOn = (g_stepIndex % 2 == 0);
+    setMotorState(nextOn, g_playback.duty);
+    g_stepDeadlineMs = now + g_playback.durationsMs[g_stepIndex];
+}
+
 uint8_t readBatteryPercent() {
-    // nRF52 ADC: 12-bit resolution, 2.4V internal reference
     digitalWrite(VBAT_ENABLE, LOW);
     delayMicroseconds(200);
 
@@ -128,77 +214,78 @@ uint8_t readBatteryPercent() {
     }
     float raw = sum / 8.0f;
 
-    // 3:1 voltage divider on XIAO nRF52840
+    digitalWrite(VBAT_ENABLE, HIGH); // Disable divider after sampling
+
+    // XIAO nRF52840 divider ratio (~3.0x; tune 2.95-3.05 against multimeter)
     float pinVoltage = (raw / 4096.0f) * 2.4f;
     float vbatt = pinVoltage * 3.0f;
 
-    // LiPo 3.3V-4.2V to 0-100%
     float pct = (vbatt - 3.3f) / (4.2f - 3.3f) * 100.0f;
     if (pct < 0.0f) pct = 0.0f;
     if (pct > 100.0f) pct = 100.0f;
-    return (uint8_t)(pct + 0.5f);
+    return static_cast<uint8_t>(pct + 0.5f);
 }
 
-void pushBatteryLevel(bool forceNotify) {
-    uint8_t pct = readBatteryPercent();
-    blebas.write(pct);
+void onWriteCallback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
+    (void)conn_hdl;
+    (void)chr;
+    if (data == nullptr || len == 0) return;
 
-    if (forceNotify || pct != lastBatteryPercent) {
-        lastBatteryPercent = pct;
-        uint16_t connHandle = Bluefruit.connHandle();
-        if (connHandle != BLE_CONN_HANDLE_INVALID) {
-            blebas.notify(connHandle, pct);
-        }
-    }
+    PendingPattern incoming{};
+    const size_t copyLen = (len >= PATTERN_BUF_MAX) ? (PATTERN_BUF_MAX - 1) : len;
+    memcpy(incoming.buf, data, copyLen);
+    incoming.buf[copyLen] = '\0';
+    incoming.len = copyLen;
+
+    noInterrupts();
+    g_pendingPattern = incoming;
+    g_hasPendingPattern = true;
+    interrupts();
 }
 
-void write_callback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
-    if (len == 0) return;
-
-    size_t copyLen = (len < sizeof(pendingPatternBuf) - 1) ? len : (sizeof(pendingPatternBuf) - 1);
-    memcpy(pendingPatternBuf, data, copyLen);
-    pendingPatternBuf[copyLen] = '\0';
-
-    if (copyLen == 1 && pendingPatternBuf[0] == '1') {
-        triggerMode = 1;
-    } else if (copyLen == 1 && pendingPatternBuf[0] == '2') {
-        triggerMode = 2;
-    } else if (pendingPatternBuf[0] == 'P' || pendingPatternBuf[0] == 'p') {
-        pendingPattern = true;
-    }
+void onConnectCallback(uint16_t conn_hdl) {
+    (void)conn_hdl;
+    const uint8_t pct = readBatteryPercent();
+    batteryService.notify(pct);
+    g_lastBatteryPollMs = millis();
 }
 
-void connect_callback(uint16_t conn_handle) {
-    pushBatteryLevel(true);
+void onDisconnectCallback(uint16_t conn_hdl, uint8_t reason) {
+    (void)conn_hdl;
+    (void)reason;
+    stopPlayback();
 }
 
-void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
-    analogWrite(MOTOR_PIN, 0);
-    patternQueue.active = false;
+void startAdvertising() {
+    Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
+    Bluefruit.Advertising.addTxPower();
+    Bluefruit.Advertising.addService(pillService);
+    Bluefruit.Advertising.addName();
+    Bluefruit.Advertising.restartOnDisconnect(true);
+    Bluefruit.Advertising.setInterval(32, 244);
+    Bluefruit.Advertising.setFastTimeout(30);
     Bluefruit.Advertising.start(0);
 }
 
 void setup() {
-    pinMode(MOTOR_PIN, OUTPUT);
-    analogWrite(MOTOR_PIN, 0);
-
-    pinMode(VBAT_ENABLE, OUTPUT);
-    digitalWrite(VBAT_ENABLE, LOW);
-
-    vibrate(VIB_POWER, 200); // boot feedback
+    pinMode(PIN_MOTOR, OUTPUT);
+    stopPlayback();
 
     Bluefruit.begin();
     Bluefruit.setTxPower(4);
-    Bluefruit.setName("NotifyPill");
-    Bluefruit.Periph.setConnectCallback(connect_callback);
-    Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
+    Bluefruit.setName(DEVICE_NAME);
+    Bluefruit.Periph.setConnectCallback(onConnectCallback);
+    Bluefruit.Periph.setDisconnectCallback(onDisconnectCallback);
 
-    notifyService.begin();
+    batteryService.begin();
+    batteryService.write(readBatteryPercent());
+
+    pillService.begin();
 
     writeChar.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP);
     writeChar.setPermission(SECMODE_OPEN, SECMODE_OPEN);
-    writeChar.setMaxLen(64);
-    writeChar.setWriteCallback(write_callback);
+    writeChar.setMaxLen(PATTERN_BUF_MAX);
+    writeChar.setWriteCallback(onWriteCallback);
     writeChar.begin();
 
     notifyChar.setProperties(CHR_PROPS_NOTIFY | CHR_PROPS_READ);
@@ -206,47 +293,34 @@ void setup() {
     notifyChar.setMaxLen(20);
     notifyChar.begin();
 
-    // Battery Service (0x180F)
-    blebas.begin();
-    lastBatteryPercent = readBatteryPercent();
-    blebas.write(lastBatteryPercent);
+    startAdvertising();
 
-    Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
-    Bluefruit.Advertising.addTxPower();
-    Bluefruit.Advertising.addName();
-    Bluefruit.Advertising.addService(blebas);
-    Bluefruit.ScanResponse.addService(notifyService);
-
-    Bluefruit.Advertising.restartOnDisconnect(true);
-    Bluefruit.Advertising.setInterval(160, 244);
-    Bluefruit.Advertising.start(0);
+    // 200 ms startup pulse for hardware verification
+    setMotorState(true, MOTOR_PWM_DUTY);
+    delay(200);
+    setMotorState(false, MOTOR_PWM_DUTY);
 }
 
 void loop() {
-    if (triggerMode == 1) {
-        triggerMode = 0;
-        const uint16_t notifyPat[] = {
-                (uint16_t)NOTIFY_TIME, 150, (uint16_t)NOTIFY_TIME
-        };
-        enqueueFixedPattern(notifyPat, 3);
-    } else if (triggerMode == 2) {
-        triggerMode = 0;
-        const uint16_t callPat[] = { (uint16_t)CALL_TIME };
-        enqueueFixedPattern(callPat, 1);
+    bool hasNew = false;
+
+    noInterrupts();
+    if (g_hasPendingPattern) {
+        g_activeIncoming = g_pendingPattern;
+        g_hasPendingPattern = false;
+        hasNew = true;
+    }
+    interrupts();
+
+    if (hasNew) {
+        dispatchCommand(g_activeIncoming.buf);
     }
 
-    if (pendingPattern) {
-        pendingPattern = false;
-        parseAndQueuePattern(pendingPatternBuf);
+    updatePlayback();
+
+    const uint32_t now = millis();
+    if (Bluefruit.connected() && (now - g_lastBatteryPollMs >= BATTERY_POLL_MS)) {
+        g_lastBatteryPollMs = now;
+        batteryService.notify(readBatteryPercent());
     }
-
-    updatePatternQueue();
-
-    uint32_t now = millis();
-    if (now - lastBatteryCheckMs >= BATTERY_INTERVAL_MS) {
-        lastBatteryCheckMs = now;
-        pushBatteryLevel(false);
-    }
-
-    delay(10);
 }
