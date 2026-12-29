@@ -29,7 +29,7 @@
     <string name="btn_copy_action_notify">通知（np.notify）</string>
     <string name="btn_copy_action_call">着信（np.call）</string>
     <string name="btn_copy_action_custom">カスタム（np.custom）</string>
-    <string name="extra">エスクトラ1（カスタム用）</string>
+    <string name="extra">エクストラ1（カスタム用）</string>
     <string name="key">パラメーター名</string>
     <string name="value">値</string>
     <string name="btn_copy_extra_pattern_sample">サンプルをコピー（%1$s）</string>
