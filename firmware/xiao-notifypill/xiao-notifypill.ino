@@ -2,13 +2,14 @@
 #include <bluefruit.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 // Pins
 #ifndef PIN_VBAT
 #define PIN_VBAT 32
 #endif
 #ifndef VBAT_ENABLE
-#define VBAT_ENABLE 14
+#define VBAT_ENABLE 14 // Active LOW on XIAO nRF52840
 #endif
 
 constexpr uint8_t PIN_MOTOR = D0;
@@ -16,6 +17,7 @@ constexpr uint8_t MOTOR_PWM_DUTY = 255; // Adjust as needed (0..255)
 
 // Timing constants (ms)
 constexpr uint32_t NOTIFY_TIME_MS = 200;
+constexpr uint32_t NOTIFY_GAP_MS = 150;
 constexpr uint32_t CALL_TIME_MS = 1000;
 constexpr uint32_t MAX_STEP_MS = 5000;
 constexpr size_t MAX_PATTERN_STEPS = 16;
@@ -47,7 +49,12 @@ struct PatternQueue {
     size_t count = 0;
 };
 
-// Handoff buffer from write_callback to loop()
+struct VoltagePoint {
+    float voltage;
+    uint8_t percent;
+};
+
+// Handoff buffer from write callback to loop()
 volatile bool g_hasPendingPattern = false;
 PendingPattern g_pendingPattern{};
 PendingPattern g_activeIncoming{};
@@ -60,16 +67,23 @@ bool g_playing = false;
 uint32_t g_stepDeadlineMs = 0;
 uint32_t g_lastBatteryPollMs = 0;
 
-static void formatHex(const uint8_t* data, size_t len, char* out, size_t outSize) {
-    if (outSize == 0) return;
-    static const char kHexDigits[] = "0123456789ABCDEF";
-    size_t pos = 0;
-    for (size_t i = 0; i < len && (pos + 2) < outSize; ++i) {
-        out[pos++] = kHexDigits[(data[i] >> 4) & 0x0F];
-        out[pos++] = kHexDigits[data[i] & 0x0F];
-    }
-    out[pos] = '\0';
-}
+// 1S LiPo discharge curve approximation (descending voltage)
+static constexpr VoltagePoint kLiPoLut[] = {
+    { 4.15f, 100 },
+    { 4.11f,  95 },
+    { 4.05f,  88 },
+    { 3.98f,  78 },
+    { 3.92f,  68 },
+    { 3.87f,  58 },
+    { 3.82f,  46 },
+    { 3.78f,  34 },
+    { 3.74f,  23 },
+    { 3.68f,  13 },
+    { 3.55f,   6 },
+    { 3.30f,   0 },
+};
+
+static constexpr size_t kLiPoLutCount = sizeof(kLiPoLut) / sizeof(kLiPoLut[0]);
 
 void setMotorState(bool on, uint8_t duty = MOTOR_PWM_DUTY) {
     g_motorOn = on;
@@ -97,11 +111,11 @@ void startPattern(const PatternQueue& pattern) {
     g_playback = pattern;
     g_stepIndex = 0;
     g_playing = true;
-    g_motorOn = true;
     g_stepDeadlineMs = millis() + g_playback.durationsMs[0];
     setMotorState(true, g_playback.duty);
 }
 
+// Binary format: [0x10, duty, step0_10ms, step1_10ms, ...] (clamped to MAX_STEP_MS)
 bool parseBinaryPattern(const uint8_t* data, size_t len, PatternQueue& out) {
     out.count = 0;
     out.duty = MOTOR_PWM_DUTY;
@@ -186,12 +200,9 @@ void dispatchTextCommand(const char* cmd) {
         PatternQueue q{};
         q.duty = MOTOR_PWM_DUTY;
         q.durationsMs[0] = NOTIFY_TIME_MS;
-        q.durationsMs[1] = 150;
+        q.durationsMs[1] = NOTIFY_GAP_MS;
         q.durationsMs[2] = NOTIFY_TIME_MS;
         q.count = 3;
-        Serial.printf("[CMD] preset=1 duty=%u count=%u\n",
-                      static_cast<unsigned>(q.duty),
-                      static_cast<unsigned>(q.count));
         startPattern(q);
         return;
     }
@@ -201,9 +212,6 @@ void dispatchTextCommand(const char* cmd) {
         q.duty = MOTOR_PWM_DUTY;
         q.durationsMs[0] = CALL_TIME_MS;
         q.count = 1;
-        Serial.printf("[CMD] preset=2 duty=%u count=%u\n",
-                      static_cast<unsigned>(q.duty),
-                      static_cast<unsigned>(q.count));
         startPattern(q);
         return;
     }
@@ -213,9 +221,6 @@ void dispatchTextCommand(const char* cmd) {
         ((trimmed[0] == 'P' || trimmed[0] == 'p') && trimmed[1] == ':')) {
         PatternQueue q{};
         if (parseCustomPattern(trimmed, q)) {
-            Serial.printf("[CMD] text duty=%u count=%u\n",
-                          static_cast<unsigned>(q.duty),
-                          static_cast<unsigned>(q.count));
             startPattern(q);
         }
     }
@@ -227,9 +232,6 @@ void dispatchCommand(const PendingPattern& pkt) {
     if (pkt.buf[0] == TAG_CUSTOM_PATTERN) {
         PatternQueue q{};
         if (parseBinaryPattern(pkt.buf, pkt.len, q)) {
-            Serial.printf("[BIN] duty=%u count=%u\n",
-                          static_cast<unsigned>(q.duty),
-                          static_cast<unsigned>(q.count));
             startPattern(q);
         }
         return;
@@ -262,29 +264,41 @@ void updatePlayback() {
     g_stepDeadlineMs = now + g_playback.durationsMs[g_stepIndex];
 }
 
+uint8_t voltageToPercent(float vbatt) {
+    if (vbatt >= kLiPoLut[0].voltage) {
+        return kLiPoLut[0].percent;
+    }
+    if (vbatt <= kLiPoLut[kLiPoLutCount - 1].voltage) {
+        return kLiPoLut[kLiPoLutCount - 1].percent;
+    }
+
+    for (size_t i = 0; i < kLiPoLutCount - 1; ++i) {
+        const VoltagePoint& hi = kLiPoLut[i];
+        const VoltagePoint& lo = kLiPoLut[i + 1];
+        if (vbatt <= hi.voltage && vbatt >= lo.voltage) {
+            const float ratio = (vbatt - lo.voltage) / (hi.voltage - lo.voltage);
+            const float pct = lo.percent + ratio * (hi.percent - lo.percent);
+            return static_cast<uint8_t>(pct + 0.5f);
+        }
+    }
+    return 0;
+}
+
 uint8_t readBatteryPercent() {
     digitalWrite(VBAT_ENABLE, LOW);
-    delayMicroseconds(200);
-
-    analogReference(AR_INTERNAL_2_4);
-    analogReadResolution(12);
+    delay(2); // Allow 1M/510k divider to settle for ADC sampling
 
     uint32_t sum = 0;
     for (int i = 0; i < 8; i++) {
         sum += analogRead(PIN_VBAT);
     }
-    float raw = sum / 8.0f;
+    digitalWrite(VBAT_ENABLE, HIGH);
 
-    digitalWrite(VBAT_ENABLE, HIGH); // Disable divider after sampling
+    const float raw = sum / 8.0f;
+    const float pinVoltage = (raw / 4096.0f) * 2.4f;
+    const float vbatt = pinVoltage * 2.961f;
 
-    // XIAO nRF52840 divider ratio (~3.0x; tune 2.95-3.05 against multimeter)
-    float pinVoltage = (raw / 4096.0f) * 2.4f;
-    float vbatt = pinVoltage * 3.0f;
-
-    float pct = (vbatt - 3.3f) / (4.2f - 3.3f) * 100.0f;
-    if (pct < 0.0f) pct = 0.0f;
-    if (pct > 100.0f) pct = 100.0f;
-    return static_cast<uint8_t>(pct + 0.5f);
+    return voltageToPercent(vbatt);
 }
 
 void onWriteCallback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
@@ -294,16 +308,10 @@ void onWriteCallback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, u
 
     const size_t copyLen = (len > PATTERN_BUF_MAX) ? PATTERN_BUF_MAX : len;
 
-    char hexBuf[(PATTERN_BUF_MAX * 2) + 1];
-    formatHex(data, copyLen, hexBuf, sizeof(hexBuf));
-    Serial.printf("[RX] len=%u hex=%s\n", static_cast<unsigned>(len), hexBuf);
-
-    PendingPattern incoming{};
-    memcpy(incoming.buf, data, copyLen);
-    incoming.len = copyLen;
-
+    // Copy to handoff slot under interrupts disabled to avoid torn reads in loop()
     noInterrupts();
-    g_pendingPattern = incoming;
+    memcpy(g_pendingPattern.buf, data, copyLen);
+    g_pendingPattern.len = copyLen;
     g_hasPendingPattern = true;
     interrupts();
 }
@@ -339,11 +347,8 @@ void setup() {
     pinMode(VBAT_ENABLE, OUTPUT);
     digitalWrite(VBAT_ENABLE, HIGH);
 
-    Serial.begin(115200);
-    uint32_t serialWaitStart = millis();
-    while (!Serial && (millis() - serialWaitStart < 1500)) {
-        delay(10);
-    }
+    analogReference(AR_INTERNAL_2_4);
+    analogReadResolution(12);
 
     Bluefruit.begin();
     Bluefruit.setTxPower(4);
