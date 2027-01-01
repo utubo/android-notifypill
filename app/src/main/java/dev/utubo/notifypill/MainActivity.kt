@@ -42,9 +42,7 @@ class MainActivity : ComponentActivity() {
 
     private val batteryPollRunnable = object : Runnable {
         override fun run() {
-            if (BleManager.isConnected()) {
-                BleManager.requestBatteryRead()
-            }
+            BleManager.requestBatteryRefresh(this@MainActivity)
             batteryPollHandler.postDelayed(this, batteryPollIntervalMs)
         }
     }
@@ -72,7 +70,7 @@ class MainActivity : ComponentActivity() {
         binding.btnSend2.setOnClickListener { sendLocalAction(MacroCommandReceiver.ACTION_CALL) }
         binding.btnSendCustom.setOnClickListener { sendLocalCustom(SAMPLE_PATTERN) }
         binding.btnSendCustom.text = getString(R.string.btn_send_custom, SAMPLE_PATTERN)
-        binding.btnBattery.setOnClickListener { BleManager.requestBatteryRead() }
+        binding.btnBattery.setOnClickListener { BleManager.requestBatteryRefresh(this) }
 
         binding.btnCopyActionNotify.setOnClickListener {
             copyToClipboard("Action", MacroCommandReceiver.ACTION_NOTIFY)
@@ -159,6 +157,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        BleManager.batteryOpsEnabled = true
         BleManager.setStatusListener { msg, battery ->
             runOnUiThread { renderStatus(msg, battery) }
         }
@@ -167,6 +166,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        BleManager.batteryOpsEnabled = false
         batteryPollHandler.removeCallbacks(batteryPollRunnable)
         BleManager.setStatusListener(null)
         super.onPause()

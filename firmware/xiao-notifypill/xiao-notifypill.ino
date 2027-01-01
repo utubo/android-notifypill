@@ -88,6 +88,8 @@ static constexpr VoltagePoint kLiPoLut[] = {
 
 static constexpr size_t kLiPoLutCount = sizeof(kLiPoLut) / sizeof(kLiPoLut[0]);
 
+void refreshBatteryCharacteristic(bool notifyIfConnected);
+
 void setMotorState(bool on, uint8_t duty = MOTOR_PWM_DUTY) {
     g_motorOn = on;
     if (on) {
@@ -146,8 +148,8 @@ bool parseCustomPattern(const char* input, PatternQueue& out) {
         ++p;
     }
 
-    // Optional "P:" or "p:" prefix
-    if ((p[0] == 'P' || p[0] == 'p') && p[1] == ':') {
+    // Optional "P:" prefix
+    if (p[0] == 'P' && p[1] == ':') {
         p += 2;
         while (*p == ' ' || *p == '\t') {
             ++p;
@@ -219,9 +221,14 @@ void dispatchTextCommand(const char* cmd) {
         return;
     }
 
+    if (strcmp(trimmed, "B") == 0) {
+        refreshBatteryCharacteristic(true);
+        return;
+    }
+
     // Custom pattern: "P:duty,on,off,..." or "duty,on,off,..."
     if (strchr(trimmed, ',') != nullptr ||
-        ((trimmed[0] == 'P' || trimmed[0] == 'p') && trimmed[1] == ':')) {
+        (trimmed[0] == 'P' && trimmed[1] == ':')) {
         PatternQueue q{};
         if (parseCustomPattern(trimmed, q)) {
             startPattern(q);

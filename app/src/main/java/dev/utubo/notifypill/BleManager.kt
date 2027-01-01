@@ -49,6 +49,9 @@ object BleManager {
     private const val MAX_BINARY_STEPS = 18 // 1(tag) + 1(duty) + 18 = 20 bytes
     private const val TAG_CUSTOM_PATTERN: Byte = 0x10
 
+    @Volatile
+    var batteryOpsEnabled: Boolean = false
+
     private data class QueuedCommand(
         val rawCmd: String,
         val payload: ByteArray,
@@ -77,6 +80,7 @@ object BleManager {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val commandQueue = ArrayDeque<QueuedCommand>()
+    private val cccdQueue = ArrayDeque<BluetoothGattDescriptor>()
 
     private var bluetoothGatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
@@ -145,7 +149,7 @@ object BleManager {
     fun isConnecting(): Boolean = isConnecting
 
     fun isValidCommand(cmd: String): Boolean {
-        if (cmd == "1" || cmd == "2") return true
+        if (cmd == "1" || cmd == "2" || cmd == "B") return true
         if (!cmd.startsWith("P:")) return false
         val parts = cmd.removePrefix("P:").split(",")
         if (parts.size < 2 || parts.size % 2 != 0) return false
@@ -191,6 +195,7 @@ object BleManager {
         pendingWrite = null
         awaitingBatteryRead = false
         pendingCccdDescriptor = null
+        cccdQueue.clear()
     }
 
     private fun toHex(bytes: ByteArray): String {
@@ -202,7 +207,7 @@ object BleManager {
     }
 
     private fun encodePayload(cmd: String): ByteArray? {
-        if (cmd == "1" || cmd == "2") {
+        if (cmd == "1" || cmd == "2" || cmd == "B") {
             return cmd.toByteArray(Charsets.UTF_8)
         }
 
@@ -290,8 +295,16 @@ object BleManager {
     private fun flushQueueIfReady() {
         if (pendingWrite != null || awaitingBatteryRead || pendingCccdDescriptor != null) return
         val gatt = bluetoothGatt ?: return
+        if (!isConnected) return
+
+        if (cccdQueue.isNotEmpty()) {
+            val nextDesc = cccdQueue.removeFirst()
+            startCccdWriteIfNeeded(gatt, nextDesc)
+            return
+        }
+
         val char = writeChar ?: return
-        if (!isConnected || commandQueue.isEmpty()) return
+        if (commandQueue.isEmpty()) return
 
         val nextCmd = commandQueue.peekFirst() ?: return
         val writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
@@ -467,14 +480,14 @@ object BleManager {
         }
     }
 
-    private fun handleBatteryReadResult(status: Int, raw: ByteArray?) {
+    private fun handleBatteryReadResult(status: Int, raw: ByteArray?, source: String = "read") {
         mainHandler.removeCallbacks(batteryTimeoutRunnable)
         awaitingBatteryRead = false
 
         if (status == BluetoothGatt.GATT_SUCCESS && raw != null && raw.isNotEmpty()) {
             batteryTimeouts = 0
             batteryPercent = raw[0].toInt() and 0xFF
-            reportStatus("Battery updated: ${batteryPercent}%")
+            reportStatus("Battery updated ($source): ${batteryPercent}%")
         } else {
             batteryTimeouts += 1
             if (batteryTimeouts >= MAX_BATTERY_TIMEOUTS) {
@@ -486,10 +499,25 @@ object BleManager {
 
     @SuppressLint("MissingPermission")
     fun requestBatteryRead() {
-        if (!isConnected || awaitingBatteryRead || pendingWrite != null || pendingCccdDescriptor != null) return
-        val gatt = bluetoothGatt ?: return
+        if (!isConnected) {
+            reportStatus("Battery read skipped: not connected")
+            return
+        }
+        if (awaitingBatteryRead || pendingWrite != null || pendingCccdDescriptor != null) {
+            reportStatus(
+                "Battery read busy (bat=$awaitingBatteryRead, w=${pendingWrite != null}, cccd=${pendingCccdDescriptor != null})"
+            )
+            return
+        }
+        val gatt = bluetoothGatt ?: run {
+            reportStatus("Battery read skipped: gatt null")
+            return
+        }
         val batteryChar = gatt.getService(BATTERY_SERVICE_UUID)
-            ?.getCharacteristic(BATTERY_LEVEL_UUID) ?: return
+            ?.getCharacteristic(BATTERY_LEVEL_UUID) ?: run {
+            reportStatus("Battery read skipped: char not found")
+            return
+        }
 
         awaitingBatteryRead = true
         mainHandler.removeCallbacks(batteryTimeoutRunnable)
@@ -500,10 +528,21 @@ object BleManager {
             awaitingBatteryRead = false
             mainHandler.removeCallbacks(batteryTimeoutRunnable)
             batteryTimeouts += 1
+            reportStatus("Battery read rejected (#$batteryTimeouts)")
             if (batteryTimeouts >= MAX_BATTERY_TIMEOUTS) {
                 forceReconnect("Battery read rejected")
             }
+        } else {
+            reportStatus("Battery read requested...")
         }
+    }
+
+    fun requestBatteryRefresh(context: Context) {
+        if (!isConnected) {
+            requestBatteryRead()
+            return
+        }
+        enqueueCommand(context, "B")
     }
 
     @SuppressLint("MissingPermission")
@@ -574,13 +613,20 @@ object BleManager {
                 batteryTimeouts = 0
                 reportStatus("Ready (persistent link)")
 
-                val cccd = nChar?.let {
+                cccdQueue.clear()
+                nChar?.let {
                     gatt.setCharacteristicNotification(it, true)
-                    it.getDescriptor(CCCD_UUID)
+                    it.getDescriptor(CCCD_UUID)?.let { desc -> cccdQueue.addLast(desc) }
                 }
+                gatt.getService(BATTERY_SERVICE_UUID)
+                    ?.getCharacteristic(BATTERY_LEVEL_UUID)
+                    ?.let { batChar ->
+                        gatt.setCharacteristicNotification(batChar, true)
+                        batChar.getDescriptor(CCCD_UUID)?.let { desc -> cccdQueue.addLast(desc) }
+                    }
 
-                if (cccd != null) {
-                    startCccdWriteIfNeeded(gatt, cccd)
+                if (cccdQueue.isNotEmpty()) {
+                    flushQueueIfReady()
                 } else if (commandQueue.isNotEmpty()) {
                     flushQueueIfReady()
                 } else {
@@ -597,7 +643,9 @@ object BleManager {
             mainHandler.post {
                 if (descriptor.uuid == CCCD_UUID) {
                     pendingCccdDescriptor = null
-                    if (commandQueue.isNotEmpty()) {
+                    if (cccdQueue.isNotEmpty()) {
+                        flushQueueIfReady()
+                    } else if (commandQueue.isNotEmpty()) {
                         flushQueueIfReady()
                     } else {
                         requestBatteryRead()
@@ -626,7 +674,7 @@ object BleManager {
             if (characteristic.uuid == BATTERY_LEVEL_UUID) {
                 @Suppress("DEPRECATION")
                 val raw = characteristic.value
-                mainHandler.post { handleBatteryReadResult(status, raw) }
+                mainHandler.post { handleBatteryReadResult(status, raw, "read") }
             }
         }
 
@@ -637,7 +685,31 @@ object BleManager {
             status: Int
         ) {
             if (characteristic.uuid == BATTERY_LEVEL_UUID) {
-                mainHandler.post { handleBatteryReadResult(status, value) }
+                mainHandler.post { handleBatteryReadResult(status, value, "read") }
+            }
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            if (characteristic.uuid == BATTERY_LEVEL_UUID) {
+                @Suppress("DEPRECATION")
+                val raw = characteristic.value
+                if (raw != null && raw.isNotEmpty()) {
+                    mainHandler.post { handleBatteryReadResult(BluetoothGatt.GATT_SUCCESS, raw, "notify") }
+                }
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            if (characteristic.uuid == BATTERY_LEVEL_UUID && value.isNotEmpty()) {
+                mainHandler.post { handleBatteryReadResult(BluetoothGatt.GATT_SUCCESS, value, "notify") }
             }
         }
     }
