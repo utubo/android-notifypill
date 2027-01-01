@@ -22,7 +22,11 @@ constexpr uint32_t CALL_TIME_MS = 1000;
 constexpr uint32_t MAX_STEP_MS = 5000;
 constexpr size_t MAX_PATTERN_STEPS = 16;
 constexpr size_t PATTERN_BUF_MAX = 64;
-constexpr uint32_t BATTERY_POLL_MS = 60000;
+
+// Advertising intervals (0.625 ms units)
+constexpr uint16_t ADV_INTERVAL_FAST = 160; // 100 ms
+constexpr uint16_t ADV_INTERVAL_SLOW = 800; // 500 ms
+constexpr uint16_t ADV_FAST_TIMEOUT_S = 30;
 
 // Binary packet tags
 constexpr uint8_t TAG_CUSTOM_PATTERN = 0x10;
@@ -65,7 +69,6 @@ size_t g_stepIndex = 0;
 bool g_motorOn = false;
 bool g_playing = false;
 uint32_t g_stepDeadlineMs = 0;
-uint32_t g_lastBatteryPollMs = 0;
 
 // 1S LiPo discharge curve approximation (descending voltage)
 static constexpr VoltagePoint kLiPoLut[] = {
@@ -301,6 +304,14 @@ uint8_t readBatteryPercent() {
     return voltageToPercent(vbatt);
 }
 
+void refreshBatteryCharacteristic(bool notifyIfConnected) {
+    const uint8_t pct = readBatteryPercent();
+    batteryService.write(pct);
+    if (notifyIfConnected && Bluefruit.connected()) {
+        batteryService.notify(pct);
+    }
+}
+
 void onWriteCallback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
     (void)conn_hdl;
     (void)chr;
@@ -318,9 +329,7 @@ void onWriteCallback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, u
 
 void onConnectCallback(uint16_t conn_hdl) {
     (void)conn_hdl;
-    const uint8_t pct = readBatteryPercent();
-    batteryService.notify(pct);
-    g_lastBatteryPollMs = millis();
+    refreshBatteryCharacteristic(true);
 }
 
 void onDisconnectCallback(uint16_t conn_hdl, uint8_t reason) {
@@ -335,8 +344,8 @@ void startAdvertising() {
     Bluefruit.Advertising.addService(pillService);
     Bluefruit.Advertising.addName();
     Bluefruit.Advertising.restartOnDisconnect(true);
-    Bluefruit.Advertising.setInterval(32, 244);
-    Bluefruit.Advertising.setFastTimeout(30);
+    Bluefruit.Advertising.setInterval(ADV_INTERVAL_FAST, ADV_INTERVAL_SLOW);
+    Bluefruit.Advertising.setFastTimeout(ADV_FAST_TIMEOUT_S);
     Bluefruit.Advertising.start(0);
 }
 
@@ -351,13 +360,13 @@ void setup() {
     analogReadResolution(12);
 
     Bluefruit.begin();
-    Bluefruit.setTxPower(4);
+    Bluefruit.setTxPower(4); // Keep +4 dBm for bag/obstruction reachability
     Bluefruit.setName(DEVICE_NAME);
     Bluefruit.Periph.setConnectCallback(onConnectCallback);
     Bluefruit.Periph.setDisconnectCallback(onDisconnectCallback);
 
     batteryService.begin();
-    batteryService.write(readBatteryPercent());
+    refreshBatteryCharacteristic(false);
 
     pillService.begin();
 
@@ -396,10 +405,4 @@ void loop() {
     }
 
     updatePlayback();
-
-    const uint32_t now = millis();
-    if (Bluefruit.connected() && (now - g_lastBatteryPollMs >= BATTERY_POLL_MS)) {
-        g_lastBatteryPollMs = now;
-        batteryService.notify(readBatteryPercent());
-    }
 }

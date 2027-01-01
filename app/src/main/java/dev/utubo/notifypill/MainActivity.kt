@@ -42,7 +42,9 @@ class MainActivity : ComponentActivity() {
 
     private val batteryPollRunnable = object : Runnable {
         override fun run() {
-            BleManager.requestBatteryRead()
+            if (BleManager.isConnected()) {
+                BleManager.requestBatteryRead()
+            }
             batteryPollHandler.postDelayed(this, batteryPollIntervalMs)
         }
     }
